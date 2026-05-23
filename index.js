@@ -8,8 +8,142 @@ const path = require('path');
 const axios = require('axios');
 const config = require('./config');
 
-// Inisialisasi Bot
-const bot = new TelegramBot(config.botToken, { polling: true });
+// ========================================
+// ANTI ERROR & EXCEPTION HANDLING SYSTEM
+// ========================================
+
+// Global error handler untuk uncaught exceptions
+process.on('uncaughtException', (error) => {
+  console.error('❌ UNCAUGHT EXCEPTION:', error.message);
+  console.error('Stack:', error.stack);
+  // Bot tetap jalan meskipun ada error
+});
+
+// Global error handler untuk unhandled promise rejections
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('❌ UNHANDLED REJECTION:', reason);
+  // Bot tetap jalan meskipun ada unhandled rejection
+});
+
+// Inisialisasi Bot dengan robust polling options
+const bot = new TelegramBot(config.botToken, { 
+  polling: {
+    interval: 300,
+    autoStart: true,
+    params: {
+      timeout: 10,
+      allowed_updates: ['message', 'callback_query', 'my_chat_member']
+    }
+  }
+});
+
+// Bot polling error handler
+bot.on('polling_error', (error) => {
+  console.error('⚠️ POLLING ERROR:', error.code || error.message);
+  if (error.message && error.message.includes('409')) {
+    console.log('⚠️ Bot instance conflict - restart diperlukan');
+  }
+});
+
+// Bot error handler umum
+bot.on('error', (error) => {
+  console.error('⚠️ BOT ERROR:', error.message);
+});
+
+// ========================================
+// SAFE MESSAGE WRAPPER FUNCTIONS
+// ========================================
+
+// Safe send message wrapper
+async function safeSendMessage(chatId, text, options = {}) {
+  try {
+    if (!chatId || !text) {
+      console.warn('⚠️ Missing chatId or text for sendMessage');
+      return null;
+    }
+    
+    // Validate text length (max 4096 chars)
+    const safeText = String(text).substring(0, 4096);
+    
+    return await bot.sendMessage(chatId, safeText, {
+      parse_mode: 'Markdown',
+      disable_web_page_preview: true,
+      ...options
+    }).catch(err => {
+      console.error('Error sending message:', err.message);
+      return null;
+    });
+  } catch (error) {
+    console.error('SafeSendMessage Error:', error.message);
+    return null;
+  }
+}
+
+// Safe edit message wrapper
+async function safeEditMessageText(text, options = {}) {
+  try {
+    if (!text || !options.chat_id || !options.message_id) {
+      console.warn('⚠️ Missing required fields for editMessageText');
+      return null;
+    }
+    
+    // Validate text length (max 4096 chars)
+    const safeText = String(text).substring(0, 4096);
+    
+    return await bot.editMessageText(safeText, {
+      parse_mode: 'Markdown',
+      disable_web_page_preview: true,
+      ...options
+    }).catch(err => {
+      console.error('Error editing message:', err.message);
+      return null;
+    });
+  } catch (error) {
+    console.error('SafeEditMessageText Error:', error.message);
+    return null;
+  }
+}
+
+// Safe answer callback query wrapper
+async function safeAnswerCallbackQuery(queryId, text = '', showAlert = false) {
+  try {
+    if (!queryId) {
+      console.warn('⚠️ Missing queryId for answerCallbackQuery');
+      return null;
+    }
+    
+    return await bot.answerCallbackQuery(queryId, text, showAlert).catch(err => {
+      console.error('Error answering callback query:', err.message);
+      return null;
+    });
+  } catch (error) {
+    console.error('SafeAnswerCallbackQuery Error:', error.message);
+    return null;
+  }
+}
+
+// ========================================
+// AXIOS CONFIGURATION & RETRY LOGIC
+// ========================================
+
+// Setup axios dengan timeout dan error handling
+axios.defaults.timeout = 15000; // 15 detik timeout
+axios.defaults.validateStatus = () => true; // Jangan throw error untuk status apapun
+
+// Retry function untuk axios requests yang gagal
+async function axiosRetry(fn, retries = 3, delay = 1000) {
+  try {
+    return await fn();
+  } catch (error) {
+    if (retries > 0) {
+      console.log(`⚠️ Request retry ${4 - retries}/3, tunggu ${delay}ms...`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      return axiosRetry(fn, retries - 1, delay * 1.5);
+    }
+    console.error('❌ Request failed after 3 retries:', error.message);
+    throw error;
+  }
+}
 
 // ========================================
 // DATABASE MANAGEMENT
@@ -212,7 +346,7 @@ async function createPanelServer(userId, serverName, ram) {
         name: uniqueServerName,
         user_id: userId,
         egg_id: config.eggId,
-        docker_image: 'ghcr.io/pterodactyl/yolks:nodejs_24', // Node.js 18 image
+        docker_image: 'ghcr.io/pterodactyl/yolks:nodejs_18', // Node.js 18 image
         startup: 'node index.js', // Node.js startup command
         limits: {
           memory: ram,
@@ -273,27 +407,32 @@ function generatePassword() {
 
 // /start command
 bot.onText(/\/start/, async (msg) => {
-  const chatId = msg.chat.id;
-  const userId = msg.from.id;
+  try {
+    const chatId = msg.chat?.id;
+    const userId = msg.from?.id;
 
-  // Cek apakah owner
-  if (userId === config.ownerUserId) {
-    bot.sendMessage(chatId, config.ownerWelcomeMessage, {
-      parse_mode: 'Markdown',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: '👨‍💼 Owner Menu', callback_data: 'owner_menu' }],
-          [{ text: '📘 Bantuan', callback_data: 'help' }]
-        ]
-      }
-    });
-    return;
-  }
+    if (!chatId || !userId) {
+      console.warn('⚠️ Invalid message data for /start');
+      return;
+    }
 
-  // Cek apakah user sudah join channel
-  const isJoined = await isUserJoinedChannel(userId);
-  
-  if (!isJoined) {
+    // Cek apakah owner
+    if (userId === config.ownerUserId) {
+      await safeSendMessage(chatId, config.ownerWelcomeMessage, {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '👨‍💼 Owner Menu', callback_data: 'owner_menu' }],
+            [{ text: '📘 Bantuan', callback_data: 'help' }]
+          ]
+        }
+      });
+      return;
+    }
+
+    // Cek apakah user sudah join channel
+    const isJoined = await isUserJoinedChannel(userId);
+    
+    if (!isJoined) {
     bot.sendMessage(chatId, `❌ *Anda harus join channel terlebih dahulu!*\n\n📢 Channel: @${config.channelUsername}\n\nSilakan join channel dan ketik /menu untuk memulai.`, {
       parse_mode: 'Markdown',
       reply_markup: {
@@ -303,36 +442,47 @@ bot.onText(/\/start/, async (msg) => {
       }
     });
     return;
-  }
-
-  // User sudah join
-  bot.sendMessage(chatId, config.welcomeMessage, {
-    parse_mode: 'Markdown',
-    reply_markup: {
-      inline_keyboard: [
-        [{ text: '🚀 Buat Panel Node.js Baru', callback_data: 'create_panel' }],
-        [{ text: '📊 Status Panel Saya', callback_data: 'my_status' }],
-        [{ text: '📘 Bantuan', callback_data: 'help' }]
-      ]
     }
-  });
+
+    // User sudah join
+    await safeSendMessage(chatId, config.welcomeMessage, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🚀 Buat Panel Node.js Baru', callback_data: 'create_panel' }],
+          [{ text: '📊 Status Panel Saya', callback_data: 'my_status' }],
+          [{ text: '📘 Bantuan', callback_data: 'help' }]
+        ]
+      }
+    });
+  } catch (error) {
+    console.error('❌ /start Command Error:', error.message);
+    await safeSendMessage(msg.chat?.id, '❌ Terjadi error. Silakan coba lagi.').catch(() => {});
+  }
 });
 
 // /update command - Auto update bot dari GitHub (OWNER ONLY)
 bot.onText(/\/update/, async (msg) => {
-  const chatId = msg.chat.id;
-  const userId = msg.from.id;
+  try {
+    const chatId = msg.chat?.id;
+    const userId = msg.from?.id;
 
-  // Hanya owner yang bisa menggunakan
-  if (userId !== config.ownerUserId) {
-    bot.sendMessage(chatId, `🔐 *Command Terbatas*\n\nHanya owner yang dapat menggunakan perintah ini.`, {
-      parse_mode: 'Markdown'
-    });
-    return;
+    if (!chatId || !userId) {
+      console.warn('⚠️ Invalid message data for /update');
+      return;
+    }
+
+    // Hanya owner yang bisa menggunakan
+    if (userId !== config.ownerUserId) {
+      await safeSendMessage(chatId, `🔐 *Command Terbatas*\n\nHanya owner yang dapat menggunakan perintah ini.`);
+      return;
+    }
+
+    // Jalankan update
+    await updateBotCode(chatId);
+  } catch (error) {
+    console.error('❌ /update Command Error:', error.message);
+    await safeSendMessage(msg.chat?.id, '❌ Terjadi error: ' + error.message).catch(() => {});
   }
-
-  // Jalankan update
-  await updateBotCode(chatId);
 });
 
 // /menu command
@@ -414,26 +564,34 @@ bot.onText(/\/ownermenu/, (msg) => {
 
 // Create Panel Flow
 bot.on('callback_query', async (query) => {
-  const chatId = query.message.chat.id;
-  const userId = query.from.id;
-  const data = query.data;
+  try {
+    const chatId = query.message?.chat?.id;
+    const userId = query.from?.id;
+    const data = query.data;
 
-  // Edit message untuk menghilangkan loading animation
-  bot.answerCallbackQuery(query.id);
+    // Validasi data callback
+    if (!chatId || !userId || !data) {
+      console.warn('⚠️ Invalid callback_query data:', { chatId, userId, data });
+      await safeAnswerCallbackQuery(query.id, '❌ Error: Data tidak valid', true);
+      return;
+    }
 
-  // Owner Menu
-  if (data === 'owner_menu') {
-    bot.editMessageText(`👨‍💼 *Menu Owner*\n\nPilih fitur yang ingin digunakan:`, {
-      chat_id: chatId,
-      message_id: query.message.message_id,
-      parse_mode: 'Markdown',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: '🔧 Maintenance', callback_data: 'owner_maintenance' }],
-          [{ text: '📢 Broadcast', callback_data: 'owner_broadcast' }],
-          [{ text: '👥 Kelola User', callback_data: 'owner_users' }],
-          [{ text: '🖥️ Lihat Server', callback_data: 'owner_servers' }],
-          [{ text: '💾 Backup Database', callback_data: 'owner_backup' }],
+    // Edit message untuk menghilangkan loading animation
+    await safeAnswerCallbackQuery(query.id, '');
+
+    // Owner Menu
+    if (data === 'owner_menu') {
+      await safeEditMessageText(`👨‍💼 *Menu Owner*\n\nPilih fitur yang ingin digunakan:`, {
+        chat_id: chatId,
+        message_id: query.message.message_id,
+        parse_mode: 'Markdown',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '🔧 Maintenance', callback_data: 'owner_maintenance' }],
+            [{ text: '📢 Broadcast', callback_data: 'owner_broadcast' }],
+            [{ text: '👥 Kelola User', callback_data: 'owner_users' }],
+            [{ text: '🖥️ Lihat Server', callback_data: 'owner_servers' }],
+            [{ text: '💾 Backup Database', callback_data: 'owner_backup' }],
           [{ text: '📤 Auto Update Bot', callback_data: 'owner_update' }],
           [{ text: '⬅️ Kembali', callback_data: 'back_main' }]
         ]
@@ -898,6 +1056,11 @@ bot.on('callback_query', async (query) => {
       });
     }
     return;
+  }
+  
+} catch (error) {
+    console.error('❌ Callback Query Error:', error.message);
+    await safeAnswerCallbackQuery(query.id, '❌ Error: ' + error.message, true).catch(() => {});
   }
 });
 
